@@ -6,7 +6,9 @@
 
 ## Quick start (Docker)
 
-```bash
+> **Support:** Docker is the **only supported installation method**. The developer team provides support in the Issues only for the Docker version.
+
+```
 git clone https://github.com/danltech/dt-mini-browser-server.git
 cd dt-mini-browser-server
 # edit docker-compose.yml: set MINI_PUBLIC_HOST to your LAN IP / domain
@@ -17,11 +19,13 @@ On first start the server creates a token, a self-signed certificate and a setup
 
 Images are published for `linux/amd64` and `linux/arm64` at `ghcr.io/danltech/dt-mini-browser-server`.
 
-## Run without Docker
+## Run locally with Python (for development only)
+
+> **Not a supported installation method.** The local Python version should only be used to **test features before opening a pull request**. Issues about local Python installations will not receive support from the developer team. For regular use, please use [Docker](#quick-start-docker).
 
 Requires Python 3.10+ and Chromium.
 
-```bash
+```
 python -m venv venv && source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 playwright install chromium
@@ -83,7 +87,7 @@ Server messages live in `i18n.py` (en, de, es, fr, it, tr, ru, ja, zh). Pull req
 
 ## Contributing
 
-Issues and pull requests are welcome.
+Issues and pull requests are welcome. Please test your changes locally with Python before opening a PR. Support in the Issues is provided for the Docker version only.
 
 ## License
 
