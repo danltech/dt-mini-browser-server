@@ -1181,7 +1181,20 @@ async def h_tap(req):
             data["external"] = href
             return json_response(data)
         try:
-            if href and href.startswith(("http://", "https://", "/")):
+            fixed = await page.evaluate("""([x, y]) => {
+                const vx = x - scrollX, vy = y - scrollY;
+                if (vx < 0 || vy < 0 || vx > innerWidth || vy > innerHeight) return false;
+                let el = document.elementFromPoint(vx, vy);
+                while (el && el !== document.body) {
+                    const p = getComputedStyle(el).position;
+                    if (p === 'fixed' || p === 'sticky') return true;
+                    el = el.parentElement;
+                }
+                return false;
+        }""", [x, y])
+            # Links in fixed/sticky-Overlays (Banner, Dialoge: "Nein, danke") per echtem Klick, nicht per
+            # goto: sie haben oft JS-Handler mit preventDefault, ein goto laedt die Seite nur neu.
+            if href and not fixed and href.startswith(("http://", "https://", "/")):
                 # Direkte Navigation zum Link (zuverlaessiger als Mausklick auf Buttons)
                 target = href
                 if href.startswith("/"):
@@ -1195,17 +1208,6 @@ async def h_tap(req):
                     except Exception as e:
                         log.warning("Tap-href goto: %s", short(e))
             else:
-                fixed = await page.evaluate("""([x, y]) => {
-                    const vx = x - scrollX, vy = y - scrollY;
-                    if (vx < 0 || vy < 0 || vx > innerWidth || vy > innerHeight) return false;
-                    let el = document.elementFromPoint(vx, vy);
-                    while (el && el !== document.body) {
-                        const p = getComputedStyle(el).position;
-                        if (p === 'fixed' || p === 'sticky') return true;
-                        el = el.parentElement;
-                    }
-                    return false;
-                }""", [x, y])
                 if not fixed:
                     await page.evaluate("([x, y, w]) => scrollTo(Math.max(0, x - w / 2), Math.max(0, y - 150))",
                                         [x, y, s.w])
@@ -1213,6 +1215,8 @@ async def h_tap(req):
                 vx, vy = x - sx, y - sy
                 await page.mouse.click(vx, vy, delay=40)
                 try:
+                    if fixed:
+                        raise RuntimeError("skip js click")  # Mausklick genuegt; Zweitklick wuerde ggf. das Element dahinter treffen
                     await page.evaluate("""([x, y]) => {
                         const el = document.elementFromPoint(x, y);
                         if (!el) return;
