@@ -960,6 +960,13 @@ async def snapshot(s, lazy=False, error=None, cert=None):
                 await lazy_scroll(page)
             else:
                 await page.evaluate("scrollTo(0, 0)")
+            # Laufende CSS-/Web-Animationen (Banner/Dialoge fahren oft ein oder wachsen) auf den
+            # Endzustand setzen, sonst wird ein halbfertiges Layout extrahiert (zu kleine Boxen).
+            try:
+                await page.evaluate("document.getAnimations().forEach(a => { try { a.finish(); } catch (e) {} })")
+                await asyncio.sleep(0.1)
+            except Exception:
+                pass
             data = await page.evaluate(EXTRACT_JS)
             break
         except Exception as e:
@@ -1192,9 +1199,34 @@ async def h_tap(req):
                 }
                 return false;
         }""", [x, y])
+            # Fixed-Elemente, die (teilweise) ausserhalb des Viewports liegen (z.B. "Nein, danke"-Leiste
+            # unter dem Banner): Mausklick/elementFromPoint gehen dort nicht -> per JS direkt klicken.
+            ofs = await page.evaluate("""([x, y]) => {
+                const vx = x - scrollX, vy = y - scrollY;
+                if (vx >= 0 && vy >= 0 && vx <= innerWidth && vy <= innerHeight) return false;
+                let best = null, ba = Infinity;
+                const ok = (e) => { const c = getComputedStyle(e);
+                    return c.display !== 'none' && c.visibility === 'visible' && c.pointerEvents !== 'none'; };
+                for (const root of document.body.querySelectorAll('*')) {
+                    const ps = getComputedStyle(root).position;
+                    if ((ps !== 'fixed' && ps !== 'sticky') || !ok(root)) continue;
+                    for (const e of [root, ...root.querySelectorAll('*')]) {
+                        const r = e.getBoundingClientRect();
+                        if (r.width < 1 || r.height < 1 || !ok(e)) continue;
+                        if (vx < r.left || vx > r.right || vy < r.top || vy > r.bottom) continue;
+                        if (r.width * r.height < ba) { ba = r.width * r.height; best = e; }
+                    }
+                }
+                if (!best) return false;
+                const t = best.closest('a[href],button,[role=button],[onclick]') || best;
+                t.click();
+                return true;
+            }""", [x, y])
             # Links in fixed/sticky-Overlays (Banner, Dialoge: "Nein, danke") per echtem Klick, nicht per
             # goto: sie haben oft JS-Handler mit preventDefault, ein goto laedt die Seite nur neu.
-            if href and not fixed and href.startswith(("http://", "https://", "/")):
+            if ofs:
+                pass
+            elif href and not fixed and href.startswith(("http://", "https://", "/")):
                 # Direkte Navigation zum Link (zuverlaessiger als Mausklick auf Buttons)
                 target = href
                 if href.startswith("/"):
