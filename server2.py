@@ -84,6 +84,10 @@ LOCALE = os.environ.get("MINI_LOCALE", "en-US")
 SHOT = os.environ.get("MINI_SHOT", "1") != "0"
 # Cookie-Banner automatisch ablehnen/ausblenden (0 = aus)
 MINI_COOKIES = os.environ.get("MINI_COOKIES", "1") != "0"
+# Automatisch App-Banner/Popups mit "Nein, danke"-Knopf wegklicken (0 = aus).
+MINI_AUTOCLOSE = os.environ.get("MINI_AUTOCLOSE", "1") != "0"
+# Komma-getrennte Hosts (Suffix-Match), "*" = alle Seiten
+MINI_AUTOCLOSE_HOSTS = [h.strip().lower() for h in os.environ.get("MINI_AUTOCLOSE_HOSTS", "willhaben.at").split(",") if h.strip()]
 # MINI_ALLOW_PRIVATE=1 erlaubt private/interne Zieladressen (Standard: blockiert)
 ALLOW_PRIVATE = os.environ.get("MINI_ALLOW_PRIVATE") == "1"
 MAX_SESSIONS = 4
@@ -181,6 +185,41 @@ COOKIE_JS = r"""
   let n = 0;
   const iv = setInterval(() => { if (tryReject() || ++n > 12) clearInterval(iv); }, 700);
   document.addEventListener('DOMContentLoaded', tryReject);
+})();
+"""
+
+POPUP_JS = r"""
+(() => {
+  const HOSTS = %s;
+  const host = location.hostname.toLowerCase();
+  if (!HOSTS.includes('*') && !HOSTS.some(h => host === h || host.endsWith('.' + h))) return;
+  const NO = /^(nein,? ?danke!?|no,? ?thanks!?|not now|nicht jetzt|vielleicht sp[aä]ter|maybe later)$/i;
+  const fixedRoot = (el) => {
+    for (let e = el; e && e !== document.body; e = e.parentElement) {
+      const p = getComputedStyle(e).position;
+      if (p === 'fixed' || p === 'sticky') return e;
+    }
+    return null;
+  };
+  const tick = () => {
+    try {
+      for (const el of document.querySelectorAll('a,button,[role=button],div,span,p')) {
+        if (el.children.length > 1) continue;
+        const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 20 || !NO.test(t)) continue;
+        const root = fixedRoot(el);
+        if (!root) continue;
+        if (root.dataset.miniClosed) {
+          root.style.setProperty('display', 'none', 'important');   // Klick wirkungslos -> ausblenden
+          continue;
+        }
+        root.dataset.miniClosed = '1';
+        (el.closest('a,button,[role=button]') || el).click();
+      }
+    } catch (e) {}
+  };
+  let n = 0;
+  const iv = setInterval(() => { tick(); if (++n > 40) clearInterval(iv); }, 500);
 })();
 """
 
@@ -845,6 +884,8 @@ async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
     await ctx.add_init_script(
         "if (/(^|\\.)(google\\.[a-z.]+|youtube\\.com)$/.test(location.hostname)) "
         "Object.defineProperty(Navigator.prototype,'userAgent',{get:()=>%r});" % google_ua())
+    if MINI_AUTOCLOSE and MINI_AUTOCLOSE_HOSTS:
+        await ctx.add_init_script(POPUP_JS % json.dumps(MINI_AUTOCLOSE_HOSTS))
     if MINI_COOKIES:
         await ctx.add_init_script(COOKIE_JS)
 
