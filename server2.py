@@ -521,13 +521,35 @@ async () => {
                .replace(/\s+/g, ' ').trim().slice(0, 300);
       } catch (e) {}
       for (const r of el.getClientRects()) {
-        if (r.width >= 4 && r.height >= 4)
+        if (r.width >= 4 && r.height >= 4) {
+          // Von Overlay (Dialog/Banner) verdeckte Links nicht antippbar machen
+          const mx = r.x + r.width / 2, my = r.y + r.height / 2;
+          if (mx >= 0 && my >= 0 && mx < VW && my < VH) {
+            const t = document.elementFromPoint(mx, my);
+            if (t && t !== el && !el.contains(t) && !t.contains(el)) continue;
+          }
           items.push(['a', R(r.x + sx), R(r.y + sy), R(r.width), R(r.height), el.href, lt]);
+        }
       }
     }
   };
 
+  // fixed/sticky-Ebenen und hoch gestapelte Elemente (Dialoge, Banner, Cookie-Consent) liegen im
+  // DOM oft vor dem Seiteninhalt, werden aber darueber gemalt -> deren Items ans Ende der
+  // Anzeigeliste, nach z-index sortiert (Zeichenreihenfolge = Stapelreihenfolge).
+  let topItems = [];
   const walk = (el, clip) => {
+    const cs0 = getComputedStyle(el);
+    const ps = cs0.position;
+    const z = parseInt(cs0.zIndex, 10);
+    const hi = ps !== 'static' && z >= 100;
+    if (ps !== 'fixed' && ps !== 'sticky' && !hi) return walk0(el, clip);
+    const st = items.length;
+    walk0(el, clip);
+    const zz = isNaN(z) ? 0 : z;
+    for (const it of items.splice(st)) topItems.push([zz, topItems.length, it]);
+  };
+  const walk0 = (el, clip) => {
     const ln = el.localName;
     if (SKIP.has(ln)) return;
     const cs = getComputedStyle(el);
@@ -573,7 +595,7 @@ async () => {
     blk = pb;
   };
 
-  const runWalk = () => { items = []; blk = 0; blkN = 0; walk(document.body, null); };
+  const runWalk = () => { items = []; topItems = []; blk = 0; blkN = 0; walk(document.body, null); topItems.sort((p, q) => p[0] - q[0] || p[1] - q[1]); for (const t of topItems) items.push(t[2]); };
   runWalk();
   // Sprites/Hintergrundbilder, deren Groesse noch unbekannt war: kurz nachladen, dann neu extrahieren
   if (pendingImgs.size) {
