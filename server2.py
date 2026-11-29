@@ -189,6 +189,26 @@ async () => {
   let items = [];
   const sx = scrollX, sy = scrollY, R = Math.round;
   const VW = innerWidth, VH = innerHeight;
+  // Zu kleine fixed/sticky-Overlays (willhaben-App-Banner: weisser Kasten mit festem height/max-height
+  // und overflow:hidden, Inhalt wie Knopf und "Nein, danke" ragt raus): Begrenzung aufheben.
+  try {
+    const fx = [];
+    for (const e of document.body.querySelectorAll('*')) {
+      const ps = getComputedStyle(e).position;
+      if (ps === 'fixed' || ps === 'sticky') fx.push(e);
+    }
+    for (const root of fx) {
+      for (const e of [root, ...root.querySelectorAll('*')]) {
+        const c = getComputedStyle(e);
+        if ((c.overflowY === 'hidden' || c.overflowY === 'clip') && c.display !== 'inline' &&
+            e.scrollHeight > e.clientHeight + 2 && e.clientHeight > 0) {
+          e.style.setProperty('height', 'auto', 'important');
+          e.style.setProperty('max-height', 'none', 'important');
+          e.style.setProperty('overflow', 'visible', 'important');
+        }
+      }
+    }
+  } catch (err) {}
   // Overflow-Vollinhalt-Fix hilft Wikipedia, zerlegt aber Amazon-Layout → nur nicht-Amazon
   const expandScrollOverflow = !/amazon\./i.test(location.hostname || '');
   const SKIP = new Set(['script','style','noscript','template','iframe','svg','video','audio',
