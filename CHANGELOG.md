@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0-beta-r3
+- Missing icons fixed: transparent images/sprites are sent as PNG; SVG images, inline SVG, icon fonts and CSS mask icons are now rendered
+- Cookie blocking added
+- Google pages fixed (separate, consistent user agent)
+- Overlays, cookie banners and dialogs are drawn on top; covered links can no longer be tapped by mistake
+- Taps on links inside overlays are real clicks, so buttons like "No thanks" work
+- Animations are finished and clipped overlays expanded before the page is read
+- "No thanks" popups are closed automatically (`MINI_AUTOCLOSE`, `MINI_AUTOCLOSE_HOSTS`, default: willhaben.at)
+- Docker images for the `dev` branch (tags `dev`, `dev-<sha>`)
+- Docs: Docker is the only supported installation method
+
 ## 1.0-beta
 - Docker image (amd64/arm64) and hardened `docker-compose.yml` (non-root, dropped capabilities, resource limits)
 - Token authentication and optional HTTPS with self-signed certificate

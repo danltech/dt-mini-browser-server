@@ -30,7 +30,7 @@ Endpunkte (alle GET, Antwort = JSON "Seitenzustand", ausser /img und /ping):
   /type?sid=..&t=text[&enter=1]               Text ins fokussierte Feld (ersetzt Inhalt)
   /back?sid=..                                Zurueck
   /state?sid=..                               Aktuellen Zustand neu auslesen (z.B. nach JS-Updates)
-  /img?sid=..&id=..&tw=320&q=40               Bild verkleinert als JPEG (204 = nicht darstellbar)
+  /img?sid=..&id=..&tw=320&q=40               Bild verkleinert als JPEG/PNG (204 = nicht darstellbar)
 
 Seitenzustand:
   {"v":1,"sid":"..","url":"..","title":"..","w":360,"h":4200,"bg":4294967295,
@@ -119,8 +119,8 @@ SETUP_FILE = MINI_FILES / "setup.txt"
 
 # Fallback, wird beim Start durch echte Chromium-Version ersetzt
 CHROME_VER = "156.0.0.0"
-UA_PRODUCT = "DTMiniBrowser-Beta/1.0-r2"
-DTMB_VER = "beta1.0-r2"
+UA_PRODUCT = "DTMiniBrowser-Beta/1.0-r3"
+DTMB_VER = "beta1.0-r3"
 
 def build_ua(android_ver="13", model="Pixel 7"):
     """Baut einen Mobile-Chrome-UA mit echter Chrome-Version + Client-Gerätedaten."""
@@ -250,7 +250,7 @@ async () => {
   } catch (err) {}
   // Overflow-Vollinhalt-Fix hilft Wikipedia, zerlegt aber Amazon-Layout → nur nicht-Amazon
   const expandScrollOverflow = !/amazon\./i.test(location.hostname || '');
-  const SKIP = new Set(['script','style','noscript','template','iframe','svg','video','audio',
+  const SKIP = new Set(['script','style','noscript','template','iframe','video','audio',
                         'canvas','object','embed','head','link','meta','title']);
 
   // Block-ID: Text im selben Block-Element (Absatz, Listenpunkt, ...) bekommt dieselbe Nummer.
@@ -377,6 +377,80 @@ async () => {
     }
   };
 
+  // ---- Icons: Inline-SVG -> data:-URL (Server rastert), Icon-Fonts -> per Canvas zeichnen
+  try { await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]); } catch (e) {}
+  const extSvg = new Map(), pendingSvg = new Set();
+  const PROPS = ['fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-opacity','stroke-linecap',
+                 'stroke-linejoin','stroke-dasharray','opacity','display','visibility','stop-color','stop-opacity'];
+  const svgItem = (el, cs, bx, clip) => {
+    const v = inter(bx, clip);
+    if (!v || bx[2] < 4 || bx[3] < 4) return;
+    const c = el.cloneNode(true);
+    const src = [el, ...el.querySelectorAll('*')], dst = [c, ...c.querySelectorAll('*')];
+    for (let i = 0; i < src.length; i++) {
+      if (src[i] !== el && src[i].closest('defs,symbol')) continue;
+      const st = getComputedStyle(src[i]);
+      for (const p of PROPS) dst[i].style.setProperty(p, st.getPropertyValue(p));
+    }
+    // <use>-Ziele ausserhalb dieses SVG (Spritesheet im Dokument oder externe Datei) mit einbetten
+    const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+    const seen = new Set();
+    const addRefs = (root, doc, base) => {
+      for (const u of root.querySelectorAll('use')) {
+        const href = u.getAttribute('href') || u.getAttribute('xlink:href') || '';
+        const k = href.indexOf('#');
+        if (k < 0) continue;
+        const file = k > 0 ? absUrl(href.slice(0, k)) : base, id = href.slice(k + 1);
+        let d = doc;
+        if (file !== base) {
+          d = extSvg.get(file);
+          if (d === undefined) { pendingSvg.add(file); continue; }
+        }
+        u.removeAttribute('xlink:href'); u.setAttribute('href', '#' + id);
+        if (!d || seen.has(id)) continue;
+        const target = d.getElementById(id);
+        if (!target || el.contains(target)) continue;
+        seen.add(id);
+        const tc = target.cloneNode(true);
+        defs.appendChild(tc);
+        addRefs(tc, d, file);
+      }
+    };
+    addRefs(c, document, '');
+    if (defs.firstChild) c.insertBefore(defs, c.firstChild);
+    if (!c.getAttribute('viewBox')) c.setAttribute('viewBox', '0 0 ' + bx[2] + ' ' + bx[3]);
+    c.setAttribute('width', bx[2]); c.setAttribute('height', bx[3]);
+    c.style.color = cs.color;
+    const xml = new XMLSerializer().serializeToString(c);
+    if (xml.length > 100000) return;
+    pushImg('data:image/svg+xml,' + encodeURIComponent(xml), bx[0], bx[1], bx[2], bx[3], 0, v);
+  };
+
+  const PUA = /^[\uE000-\uF8FF\u{F0000}-\u{10FFFD}]+$/u;
+  const LIGA = /material ?(icons|symbols)/i;
+  const glyph = (ch, st, bx, clip) => {
+    const v = inter(bx, clip);
+    if (!v || bx[2] < 4 || bx[3] < 4 || bx[2] > 200 || bx[3] > 200) return;
+    const g = document.createElement('canvas');
+    g.width = Math.ceil(bx[2] * 3); g.height = Math.ceil(bx[3] * 3);
+    const gx = g.getContext('2d');
+    gx.font = st.fontStyle + ' ' + st.fontWeight + ' ' + (parseFloat(st.fontSize) || 16) * 3 + 'px ' + st.fontFamily;
+    gx.fillStyle = st.color; gx.textAlign = 'center'; gx.textBaseline = 'middle';
+    gx.fillText(ch, g.width / 2, g.height / 2);
+    pushImg(g.toDataURL(), bx[0], bx[1], bx[2], bx[3], 0, v);
+  };
+  const pseudoIcons = (el, bx, clip) => {
+    for (const p of ['::before', '::after']) {
+      const st = getComputedStyle(el, p);
+      const m = /^["'](.*)["']$/.exec(st.content || '');
+      if (!m || !PUA.test(m[1])) continue;
+      const s = parseFloat(st.fontSize) || 16;
+      // Position des Pseudo-Elements ist nicht abfragbar: am Anfang/Ende des Elements zentrieren
+      const w = el.textContent.trim() ? Math.min(s, bx[2]) : bx[2];
+      glyph(m[1], st, [p === '::before' ? bx[0] : bx[0] + bx[2] - w, bx[1], w, bx[3]], clip);
+    }
+  };
+
   // Alle url()-Hintergrundebenen eines Elements (background-size/-position/-repeat/-origin/-clip)
   const bgImages = (cs, bx, clip) => {
     const bi = cs.backgroundImage;
@@ -435,6 +509,13 @@ async () => {
     if (!raw || !raw.trim()) return;
     const color = col(cs.color);
     if (!(color >>> 24)) return;
+    const word = raw.trim();
+    if (PUA.test(word) || LIGA.test(cs.fontFamily)) {
+      const r = document.createRange(); r.selectNodeContents(node);
+      const b = r.getBoundingClientRect();
+      glyph(word, cs, [b.x + sx, b.y + sy, b.width, b.height], clip);
+      return;
+    }
     const fs = parseFloat(cs.fontSize) || 16;
     let flags = 0;
     if (parseInt(cs.fontWeight) >= 600 || cs.fontWeight === 'bold') flags |= 1;
@@ -510,6 +591,13 @@ async () => {
     const mk = (cs.webkitMaskImage || cs.maskImage || '');
     const masked = mk.includes('url(');
     if ((bg >>> 24) && !masked) rect(bx, clip, bg, rad);
+    if (masked && (bg >>> 24)) {
+      const mm = /url\(\s*(["']?)(.*?)\1\s*\)/.exec(mk), v = inter(bx, clip);
+      if (mm && v && bx[2] <= 200 && bx[3] <= 200)
+        pushImg('mask:' + bg + ':' + Math.max(1, R(bx[2])) + 'x' + Math.max(1, R(bx[3])) + ':' +
+                absUrl(mm[2].replace(/\\(["'])/g, '$1')), bx[0], bx[1], bx[2], bx[3], 0, v);
+    }
+    pseudoIcons(el, bx, clip);
 
     bgImages(cs, bx, clip);
 
@@ -610,6 +698,12 @@ async () => {
   };
   const walk0 = (el, clip) => {
     const ln = el.localName;
+    if (ln === 'svg') {
+      const st = getComputedStyle(el);
+      if (st.display !== 'none' && st.visibility === 'visible' && parseFloat(st.opacity) !== 0)
+        svgItem(el, st, box(el), clip);
+      return;
+    }
     if (SKIP.has(ln)) return;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || parseFloat(cs.opacity) === 0) return;
@@ -657,7 +751,15 @@ async () => {
   const runWalk = () => { items = []; topItems = []; blk = 0; blkN = 0; walk(document.body, null); topItems.sort((p, q) => p[0] - q[0] || p[1] - q[1]); for (const t of topItems) items.push(t[2]); };
   runWalk();
   // Sprites/Hintergrundbilder, deren Groesse noch unbekannt war: kurz nachladen, dann neu extrahieren
-  if (pendingImgs.size) {
+  if (pendingImgs.size || pendingSvg.size) {
+    await Promise.all(Array.from(pendingSvg).map(async (u) => {
+      let d = null;
+      try {
+        const r = await fetch(u, {signal: AbortSignal.timeout(2500)});
+        if (r.ok) d = new DOMParser().parseFromString(await r.text(), 'image/svg+xml');
+      } catch (e) {}
+      extSvg.set(u, d);
+    }));
     await Promise.all(Array.from(pendingImgs.entries()).map(([u, im]) => new Promise(res => {
       const done = () => {
         nat.set(u, im.naturalWidth > 0 && im.naturalHeight > 0 ? [im.naturalWidth, im.naturalHeight] : null);
@@ -893,7 +995,7 @@ async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
         try:
             req = route.request
             host = urlparse(req.url).hostname or ""
-            if req.resource_type in ("media", "font") or any(b in host for b in BLOCK_HOSTS):
+            if req.resource_type == "media" or any(b in host for b in BLOCK_HOSTS):
                 return await route.abort()
             if not await url_allowed(req.url):
                 log.warning("blockiert (intern): %s", req.url)
@@ -1080,23 +1182,91 @@ async def snapshot(s, lazy=False, error=None, cert=None):
 # --------------------------------------------------------------------------- Bilder
 
 def shrink(raw, tw, quality):
+    """Verkleinern. Mit Transparenz -> PNG (Icons/Sprites), sonst JPEG."""
     try:
         im = Image.open(io.BytesIO(raw))
         im.draft("RGB", (tw * 2, tw * 2))  # beschleunigt JPEG-Decode, sonst ohne Wirkung
-        if im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGBA")
-            bg = Image.new("RGB", im.size, "white")
-            bg.paste(im, mask=im.split()[3])
-            im = bg
-        else:
-            im = im.convert("RGB")
+        alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+        im = im.convert("RGBA" if alpha else "RGB")
+        if alpha and im.getextrema()[3][0] == 255:
+            alpha, im = False, im.convert("RGB")
         if im.width > tw:
             im = im.resize((tw, max(1, round(im.height * tw / im.width))), Image.Resampling.LANCZOS)
         out = io.BytesIO()
-        im.save(out, "JPEG", quality=quality, optimize=True)
+        if alpha:
+            im.save(out, "PNG", optimize=True)
+        else:
+            im.save(out, "JPEG", quality=quality, optimize=True)
         return out.getvalue()
     except Exception:
         return None
+
+
+def is_svg(raw):
+    head = raw[:2000].lstrip()
+    return head.startswith(b"<") and b"<svg" in head
+
+
+async def rasterize_svg(app, raw, width):
+    """SVG in Chromium zu transparentem PNG rendern (als <img>, also ohne Skripte)."""
+    try:
+        ctx = app.get("raster")
+        if ctx is None:
+            ctx = app["raster"] = await app["browser"].new_context(viewport={"width": 1000, "height": 1000})
+            await ctx.route("**/*", lambda route: route.abort())
+        # ohne viewBox skaliert Chromium das SVG nicht
+        tag = re.search(rb"<svg\b[^>]*>", raw)
+        if tag and b"viewBox" not in tag.group(0):
+            w = re.search(rb"\swidth=[\"']([\d.]+)(?:px)?[\"']", tag.group(0))
+            h = re.search(rb"\sheight=[\"']([\d.]+)(?:px)?[\"']", tag.group(0))
+            if w and h:
+                raw = raw.replace(b"<svg", b'<svg viewBox="0 0 %s %s"' % (w.group(1), h.group(1)), 1)
+        page = await ctx.new_page()
+        try:
+            src = "data:image/svg+xml;base64," + base64.b64encode(raw).decode()
+            await page.set_content(f'<body style="margin:0"><img style="display:block;width:{width}px" src="{src}">',
+                                   timeout=5000)
+            return await page.locator("img").screenshot(omit_background=True, timeout=5000)
+        finally:
+            await page.close()
+    except Exception as e:
+        log.warning("SVG nicht darstellbar: %s", short(e))
+        return None
+
+
+def tint_mask(raw, argb, w, h, tw):
+    """mask-image nachbilden: Alpha der Maske mit der Hintergrundfarbe fuellen."""
+    try:
+        mask = Image.open(io.BytesIO(raw)).convert("RGBA")
+        size = (tw, max(1, round(tw * h / w)))
+        k = min(size[0] / mask.width, size[1] / mask.height)
+        a = mask.getchannel("A").resize((max(1, round(mask.width * k)), max(1, round(mask.height * k))))
+        full = Image.new("L", size, 0)
+        full.paste(a, ((size[0] - a.width) // 2, (size[1] - a.height) // 2))
+        im = Image.new("RGB", size, ((argb >> 16) & 255, (argb >> 8) & 255, argb & 255))
+        im.putalpha(full.point(lambda v: v * (argb >> 24) // 255))
+        out = io.BytesIO()
+        im.save(out, "PNG", optimize=True)
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+async def render_image(app, s, url, tw, quality):
+    mask = None
+    if url.startswith("mask:"):
+        _, argb, size, url = url.split(":", 3)
+        mask = (int(argb), *map(int, size.split("x")))
+    raw = await fetch_image(s, url)
+    if raw is None:
+        return None
+    if is_svg(raw):
+        raw = await rasterize_svg(app, raw, tw)
+        if raw is None:
+            return None
+    if mask:
+        return await asyncio.to_thread(tint_mask, raw, *mask, tw)
+    return await asyncio.to_thread(shrink, raw, tw, quality)
 
 
 async def fetch_image(s, url):
@@ -1409,15 +1579,13 @@ async def h_img(req):
     key = (url, tw, quality)
     data = s.cache.get(key)
     if data is None:
-        raw = await fetch_image(s, url)
-        if raw is not None:
-            data = await asyncio.to_thread(shrink, raw, tw, quality)
+        data = await render_image(req.app, s, url, tw, quality)
         if data is None:
             return web.Response(status=204)
         if len(s.cache) > 300:
             s.cache.clear()
         s.cache[key] = data
-    return web.Response(body=data, content_type="image/jpeg",
+    return web.Response(body=data, content_type="image/png" if data[:4] == b"\x89PNG" else "image/jpeg",
                         headers={"Cache-Control": "max-age=600"})
 
 
