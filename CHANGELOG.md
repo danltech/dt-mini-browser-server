@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0-beta-r4
+- Security: all browser traffic goes through a local filtering proxy, so redirects, WebSockets and DNS rebinding can no longer reach internal addresses
+- Security: no access log (query strings contained typed text), constant-time token check
+- New `MINI_DEBUG` (default off): URLs, setup string, debug files and screenshots only when enabled
+- Downloads: direct download links work, retry is possible, files are removed with the session
+- Fixed duplicate sessions on parallel requests and wrong "external link" detection
+- DNS cache entries expire after 60 seconds
+
 ## 1.0-beta-r3
 - Missing icons fixed: transparent images/sprites are sent as PNG; SVG images, inline SVG, icon fonts and CSS mask icons are now rendered
 - Cookie blocking added

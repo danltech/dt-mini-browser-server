@@ -58,6 +58,7 @@ Client kann ?lang=de|en senden; sonst MINI_FALLBACK_LANG.
 import asyncio
 import re
 import base64
+import hmac
 import gzip
 import io
 import ipaddress
@@ -69,7 +70,7 @@ import textwrap
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import quote, unquote_to_bytes, urlparse
+from urllib.parse import quote, unquote_to_bytes, urlparse, urlsplit, urlunsplit
 
 from aiohttp import web
 from PIL import Image
@@ -81,7 +82,9 @@ HOST = os.environ.get("MINI_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MINI_PORT", "8080"))
 CHROME = os.environ.get("MINI_CHROME", "")
 LOCALE = os.environ.get("MINI_LOCALE", "en-US")
-SHOT = os.environ.get("MINI_SHOT", "1") != "0"
+# Debug-Modus (Standard: aus): ausfuehrliche Logs mit URLs + Debug-Dateien in debug/
+MINI_DEBUG = os.environ.get("MINI_DEBUG", "0") == "1"
+SHOT = MINI_DEBUG and os.environ.get("MINI_SHOT", "1") != "0"
 # Cookie-Banner automatisch ablehnen/ausblenden (0 = aus)
 MINI_COOKIES = os.environ.get("MINI_COOKIES", "1") != "0"
 # Automatisch App-Banner/Popups mit "Nein, danke"-Knopf wegklicken (0 = aus).
@@ -119,8 +122,8 @@ SETUP_FILE = MINI_FILES / "setup.txt"
 
 # Fallback, wird beim Start durch echte Chromium-Version ersetzt
 CHROME_VER = "156.0.0.0"
-UA_PRODUCT = "DTMiniBrowser-Beta/1.0-r3"
-DTMB_VER = "beta1.0-r3"
+UA_PRODUCT = "DTMiniBrowser-Beta/1.0-r4"
+DTMB_VER = "beta1.0-r4"
 
 def build_ua(android_ver="13", model="Pixel 7"):
     """Baut einen Mobile-Chrome-UA mit echter Chrome-Version + Client-Gerätedaten."""
@@ -146,6 +149,7 @@ BLOCK_HOSTS = ("doubleclick.net", "googlesyndication.com", "google-analytics.com
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("mini")
+log.setLevel(logging.DEBUG if MINI_DEBUG else logging.INFO)
 
 # --------------------------------------------------------------------------- JS im Browser
 
@@ -844,15 +848,68 @@ async def url_allowed(url):
     host = u.hostname
     if not host:
         return False
-    ok = _dns_cache.get(host)
-    if ok is None:
+    ok, stamp = _dns_cache.get(host, (None, 0))
+    if ok is None or time.time() - stamp > 60:
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
             ok = all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
         except Exception:
             ok = False
-        _dns_cache[host] = ok
+        _dns_cache[host] = (ok, time.time())
     return ok
+
+
+async def _pipe(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+
+async def proxy_client(reader, writer):
+    """Lokaler Proxy fuer Chromium: prueft JEDE Verbindung (auch Redirects, WebSockets,
+    Service Worker) und verbindet genau mit der geprueften IP (gegen DNS-Rebinding)."""
+    up_writer = None
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+        line, _, rest = head.partition(b"\r\n")
+        method, target, version = line.decode("latin-1").split(" ", 2)
+        connect = method == "CONNECT"
+        u = urlsplit("//" + target if connect else target)
+        port = u.port or (443 if connect else 80)
+        infos = await asyncio.get_running_loop().getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
+        ips = [i[4][0] for i in infos]
+        if not ips or not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
+            raise PermissionError("internal address")
+        for n, ip in enumerate(ips):
+            try:
+                up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(ip, port), 10)
+                break
+            except Exception:
+                if n == len(ips) - 1:
+                    raise
+        if connect:
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        else:
+            # eine Anfrage pro Verbindung, damit kein zweiter Host durchrutscht
+            path = urlunsplit(("", "", u.path or "/", u.query, ""))
+            keep = [h for h in rest.split(b"\r\n")
+                    if h and not h.lower().startswith((b"connection:", b"proxy-connection:"))]
+            up_writer.write(b"\r\n".join([f"{method} {path} {version}".encode("latin-1"), *keep,
+                                           b"Connection: close", b"", b""]))
+        await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+    except PermissionError:
+        writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+    except Exception as e:
+        log.debug("Proxy: %s", short(e))
+    finally:
+        writer.close()
+        if up_writer:
+            up_writer.close()
 
 
 def normalize(u):
@@ -904,6 +961,7 @@ class Session:
         self.img_urls, self.img_ids, self.cache = [], {}, {}
         self.pending_download = None  # dict or None
         self.download_files = {}      # id -> path
+        self.dl_tasks = set()         # laufende Downloads
 
     def img_id(self, url):
         i = self.img_ids.get(url)
@@ -928,7 +986,7 @@ class Session:
             return
         try:
             await self.ctx.storage_state(path=str(path))
-            log.info("State gespeichert fuer cid=%s", self.cid[:12])
+            log.debug("State gespeichert fuer cid=%s", self.cid[:12])
         except Exception as e:
             log.warning("State speichern fehlgeschlagen: %s", short(e))
 
@@ -938,6 +996,13 @@ class Session:
             await self.ctx.close()
         except Exception:
             pass
+        for p in self.download_files.values():
+            p.unlink(missing_ok=True)
+
+
+async def wait_downloads(s):
+    if s.dl_tasks:
+        await asyncio.wait(list(s.dl_tasks), timeout=60)
 
 
 def attach(s, page):
@@ -955,7 +1020,7 @@ def attach(s, page):
             size = dest.stat().st_size if dest.is_file() else 0
             if size > MAX_DOWNLOAD_MB * 1024 * 1024:
                 dest.unlink(missing_ok=True)
-                log.warning("Download zu gross, verworfen: %s (%d bytes)", safe, size)
+                log.warning("Download zu gross, verworfen (%d bytes)", size)
                 return
             s.download_files[did] = dest
             s.pending_download = {
@@ -964,11 +1029,16 @@ def attach(s, page):
                 "size": size,
                 "url": download.url or "",
             }
-            log.info("Download bereit: %s (%d KB) id=%s", suggested, size // 1024, did)
+            log.debug("Download bereit: %s (%d KB) id=%s", suggested, size // 1024, did)
         except Exception as e:
             log.warning("Download-Handler: %s", short(e))
 
-    page.on("download", lambda d: asyncio.ensure_future(on_download(d)))
+    def start_download(d):
+        task = asyncio.ensure_future(on_download(d))
+        s.dl_tasks.add(task)
+        task.add_done_callback(s.dl_tasks.discard)
+
+    page.on("download", start_download)
 
 
 async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=None, lang=None):
@@ -980,7 +1050,7 @@ async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
         path = STATES_DIR / (safe + ".json") if safe else None
         if path and path.is_file():
             kw["storage_state"] = str(path)
-            log.info("Lade gespeicherten State fuer cid=%s", cid[:12])
+            log.debug("Lade gespeicherten State fuer cid=%s", cid[:12])
     ctx = await app["browser"].new_context(**kw)
     await ctx.add_init_script(INIT_JS)
     await ctx.add_init_script(
@@ -998,7 +1068,7 @@ async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
             if req.resource_type == "media" or any(b in host for b in BLOCK_HOSTS):
                 return await route.abort()
             if not await url_allowed(req.url):
-                log.warning("blockiert (intern): %s", req.url)
+                log.debug("blockiert (intern): %s", req.url)
                 return await route.abort()
             if is_google_host(host):
                 h = dict(req.headers)
@@ -1015,7 +1085,7 @@ async def new_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
     return s
 
 
-async def get_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=None, lang=None):
+async def _get_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=None, lang=None):
     ss = app["sessions"]
     s = ss.get(sid) if sid else None
     if s and (s.w != w or (cid and s.cid and s.cid != cid)):
@@ -1024,7 +1094,8 @@ async def get_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
         s = None
     if not s:
         if len(ss) >= MAX_SESSIONS:
-            old = min(ss.values(), key=lambda x: x.last)
+            idle = [x for x in ss.values() if not x.lock.locked()] or list(ss.values())
+            old = min(idle, key=lambda x: x.last)
             ss.pop(old.sid, None)
             await old.close()
         sid = sid or uuid.uuid4().hex[:12]
@@ -1037,6 +1108,11 @@ async def get_session(app, sid, w, h, dpr, cid=None, android_ver=None, model=Non
     if lang:
         s.lang = normalize_lang(lang)
     return s
+
+
+async def get_session(app, *args, **kw):
+    async with app["session_lock"]:  # keine doppelten Sitzungen bei parallelen Anfragen
+        return await _get_session(app, *args, **kw)
 
 
 def find_session(req):
@@ -1161,21 +1237,21 @@ async def snapshot(s, lazy=False, error=None, cert=None):
         data["cert"] = {"ok": True, "https": True}
     elif page.url.startswith("http://"):
         data["cert"] = {"ok": False, "https": False}
+    await wait_downloads(s)
     if s.pending_download:
         data["download"] = s.pending_download
         s.pending_download = None  # nur einmal melden
-    dt = time.time() - t0
-
-    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    log.info("%s | %d Items | %.0f KB roh | %.0f KB gzip | %.1fs Extraktion | %d Bilder",
-             page.url[:90], len(data["items"]), len(raw) / 1024,
-             len(gzip.compress(raw)) / 1024, dt, len(s.img_urls))
-    try:
-        (DEBUG_DIR / "last_page.json").write_bytes(raw)
-        if SHOT:
-            await page.screenshot(path=str(DEBUG_DIR / "last_page.png"), full_page=True, timeout=8000)
-    except Exception as e:
-        log.warning("Debug-Ausgabe fehlgeschlagen: %s", short(e))
+    if MINI_DEBUG:
+        raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        log.debug("%s | %d Items | %.0f KB roh | %.0f KB gzip | %.1fs Extraktion | %d Bilder",
+                  page.url[:90], len(data["items"]), len(raw) / 1024,
+                  len(gzip.compress(raw)) / 1024, time.time() - t0, len(s.img_urls))
+        try:
+            (DEBUG_DIR / "last_page.json").write_bytes(raw)
+            if SHOT:
+                await page.screenshot(path=str(DEBUG_DIR / "last_page.png"), full_page=True, timeout=8000)
+        except Exception as e:
+            log.warning("Debug-Ausgabe fehlgeschlagen: %s", short(e))
     return data
 
 
@@ -1345,7 +1421,9 @@ async def h_load(req):
                 # "load" wartet auf window.load; Fallback auf domcontentloaded bei Timeout
                 try:
                     resp = await s.page.goto(url, wait_until="load", timeout=30000)
-                except Exception:
+                except Exception as e:
+                    if "Download is starting" in str(e):
+                        raise
                     resp = await s.page.goto(url, wait_until="domcontentloaded", timeout=15000)
                 if resp:
                     try:
@@ -1368,20 +1446,23 @@ async def h_load(req):
                         log.warning("security_details: %s", short(e))
                         cert = {"ok": url.startswith("https"), "https": url.startswith("https")}
             except Exception as e:
-                err = short(e)
+                if "Download is starting" in str(e):
+                    await asyncio.sleep(0.5)  # Download-Event abwarten
+                else:
+                    err = short(e)
         await settle(s.page, extra=0.8)
         data = await snapshot(s, lazy=True, error=err, cert=cert)
         # Manche Seiten (Amazon-Suche etc.) liefern Inhalt erst sehr spaet.
         # Wenn wenig Items da sind, nochmal warten und erneut extrahieren.
-        if not err and data and len(data.get("items") or []) < 40:
-            log.info("Wenige Items (%d) – warte nach und extrahiere erneut", len(data.get("items") or []))
+        if not err and data and "download" not in data and len(data.get("items") or []) < 40:
+            log.debug("Wenige Items (%d) – warte nach und extrahiere erneut", len(data.get("items") or []))
             try:
                 await settle(s.page, extra=2.0)
                 await lazy_scroll(s.page)
                 data2 = await snapshot(s, lazy=False, error=None, cert=cert)
                 if data2 and len(data2.get("items") or []) > len(data.get("items") or []):
                     data = data2
-                    log.info("Nach-Extraktion: jetzt %d Items", len(data["items"]))
+                    log.debug("Nach-Extraktion: jetzt %d Items", len(data["items"]))
             except Exception as e:
                 log.warning("Nach-Extraktion fehlgeschlagen: %s", short(e))
         await s.save_state()
@@ -1389,14 +1470,12 @@ async def h_load(req):
 
 
 def is_external_scheme(url):
-    if not url:
-        return False
-    u = url.strip().lower()
-    for p in ("market:", "intent:", "tel:", "mailto:", "sms:", "geo:",
-              "whatsapp:", "tg:", "vnd.", "play.google.com/store", "fdroid."):
-        if u.startswith(p) or p in u[:64]:
-            return True
-    return False
+    u = (url or "").strip().lower()
+    if u.startswith(("market:", "intent:", "tel:", "mailto:", "sms:", "geo:", "whatsapp:",
+                     "tg:", "vnd.", "fdroid.app:", "fdroidrepo:", "fdroidrepos:")):
+        return True
+    p = urlsplit(u)
+    return p.hostname == "play.google.com" and p.path.startswith("/store")
 
 
 @api
@@ -1464,12 +1543,12 @@ async def h_tap(req):
                     from urllib.parse import urljoin
                     target = urljoin(page.url, href)
                 if not await url_allowed(target):
-                    log.warning("Tap-href blockiert: %s", target)
+                    log.debug("Tap-href blockiert: %s", target)
                 else:
                     try:
                         await page.goto(target, wait_until="domcontentloaded", timeout=25000)
                     except Exception as e:
-                        log.warning("Tap-href goto: %s", short(e))
+                        log.debug("Tap-href goto: %s", short(e))
             else:
                 if not fixed:
                     await page.evaluate("([x, y, w]) => scrollTo(Math.max(0, x - w / 2), Math.max(0, y - 150))",
@@ -1604,20 +1683,12 @@ async def h_download(req):
     # originalen Namen aus dem Dateinamen extrahieren (nach sid_id_)
     parts = name.split("_", 2)
     filename = parts[2] if len(parts) >= 3 else name
-    data = path.read_bytes()
-    # optional: nach dem Ausliefern loeschen, damit die Platte nicht vollaeuft
-    try:
-        path.unlink(missing_ok=True)
-        s.download_files.pop(did, None)
-    except Exception:
-        pass
-    headers = {
+    # Datei bleibt bis zum Ende der Sitzung liegen (erneuter Versuch moeglich)
+    return web.FileResponse(path, headers={
         "Content-Type": "application/octet-stream",
         "Content-Disposition": f'attachment; filename="{filename}"',
-        "Content-Length": str(len(data)),
         "Cache-Control": "no-store",
-    }
-    return web.Response(body=data, headers=headers)
+    })
 
 
 
@@ -1901,7 +1972,7 @@ def prepare_security():
         ssl_ctx.load_cert_chain(str(SSL_CERT_FILE), str(SSL_KEY_FILE))
         log.info("TLS: Minimum TLSv1 (Kompatibilitaet Android 4.1 / TLS 1.0+1.1)")
 
-    log.info("Setup-String (QR/App): %s", setup_uri)
+    log.debug("Setup-String (QR/App): %s", setup_uri)
     log.info("Dateien in %s: setup.txt, qr-setup.png%s%s",
              MINI_FILES,
              ", token.txt" if token else "",
@@ -1919,9 +1990,17 @@ async def token_middleware(request, handler):
     if path in ("/ping",):
         return await handler(request)
     got = request.headers.get("X-Mini-Token") or request.rel_url.query.get("token") or ""
-    if got != token:
+    if not hmac.compare_digest(got.encode(), token.encode()):
         return web.Response(status=401, text="unauthorized: missing or bad token")
     return await handler(request)
+
+
+@web.middleware
+async def debug_log_middleware(request, handler):
+    resp = await handler(request)
+    # nur Pfad, nie die Query (Token, getippte Texte)
+    log.debug("%s %s -> %s", request.method, request.path, resp.status)
+    return resp
 
 
 async def h_setup(request):
@@ -1957,6 +2036,15 @@ async def on_start(app):
         kw["args"].append("--no-sandbox")
     if CHROME:
         kw["executable_path"] = CHROME
+    app["session_lock"] = asyncio.Lock()
+    for old in DOWNLOADS_DIR.iterdir():  # Reste vom letzten Lauf
+        if old.is_file():
+            old.unlink(missing_ok=True)
+    if not ALLOW_PRIVATE:
+        app["proxy"] = await asyncio.start_server(proxy_client, "127.0.0.1", 0, limit=262144)
+        port = app["proxy"].sockets[0].getsockname()[1]
+        kw["proxy"] = {"server": f"http://127.0.0.1:{port}"}
+        kw["args"].append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     app["browser"] = await app["pw"].chromium.launch(**kw)
     try:
         ver = app["browser"].version
@@ -1977,6 +2065,8 @@ async def on_stop(app):
         await s.close()
     await app["browser"].close()
     await app["pw"].stop()
+    if "proxy" in app:
+        app["proxy"].close()
 
 
 def lan_ip():
@@ -1994,7 +2084,7 @@ def main():
     # lange (eingefuegte) Texte kommen per GET-URL: Zeilenlimit erhoehen
     token, ssl_ctx, setup_uri = prepare_security()
     app = web.Application(
-        middlewares=[token_middleware],
+        middlewares=[debug_log_middleware, token_middleware],
         handler_args={"max_line_size": 65536, "max_field_size": 65536},
     )
     app["sessions"] = {}
@@ -2022,7 +2112,7 @@ def main():
         log.info("Token-Auth aktiv (Header X-Mini-Token oder ?token=)")
     if ssl_ctx:
         log.info("TLS aktiv – Zertifikat: %s", SSL_CERT_FILE)
-    web.run_app(app, host=HOST, port=PORT, ssl_context=ssl_ctx, print=None)
+    web.run_app(app, host=HOST, port=PORT, ssl_context=ssl_ctx, print=None, access_log=None)
 
 
 if __name__ == "__main__":

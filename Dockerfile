@@ -13,7 +13,8 @@ ENV PYTHONUNBUFFERED=1 \
     MINI_PORT=8080 \
     MINI_NO_SANDBOX=1 \
     MINI_LOCALE=en-US \
-    MINI_COOKIES=0
+    MINI_COOKIES=0 \
+    MINI_DEBUG=0
 
 # Distro Chromium (Debian security updates) + fonts.
 # Playwright's own Chromium build is NOT used (it gets blocked by some sites).

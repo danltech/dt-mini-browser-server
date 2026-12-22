@@ -12,11 +12,13 @@ services:
       MINI_SETUP: "1"               # Generate token/certificate/QR on first start
       MINI_SSL: "1"                 # HTTPS with a self-signed certificate
       # MINI_TOKEN: "your-secret-token"   # otherwise generated into minifiles/token.txt
+      MINI_DEBUG: "0"               # "1" = verbose logs (incl. URLs) + debug files in /data/debug
+      # MINI_SHOT: "1"              # Screenshot per page, only with MINI_DEBUG=1
       # MINI_LOCALE: "en-US"
       # MINI_ALLOW_PRIVATE: "1"     # WARNING: disables internal-network protection
       # MINI_AUTOCLOSE: "1"        # Auto-dismiss "Nein, danke" app banners, 0 = off
       # MINI_AUTOCLOSE_HOSTS: "willhaben.at"   # comma-separated, "*" = all sites
-      # MINI_COOKIES: "1"          # Disable Cookies, 0 = cookies enabled, 1 = cookies disabled
+      # MINI_COOKIES: "1"          # "1" = reject cookie banners automatically, "0" = off (image default)
     volumes:
       - mini-data:/data             # sessions, downloads, debug output
       - ./minifiles:/data/minifiles # token, certificate, QR codes (qr-setup.png, setup.txt)
