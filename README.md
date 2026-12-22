@@ -41,7 +41,9 @@ python server2.py
 | `MINI_CHROME` | *(Playwright's)* | Path to a Chromium binary |
 | `MINI_LOCALE` | `en-US` | Browser locale |
 | `MINI_FALLBACK_LANG` | `en` | Fallback language for server messages |
-| `MINI_SHOT` | `1` | `0` = no reference screenshot (debug) |
+| `MINI_DEBUG` | `0` | `1` = verbose logs (incl. URLs) and debug files |
+| `MINI_SHOT` | `1` | `0` = no screenshot (only relevant with `MINI_DEBUG=1`) |
+| `MINI_COOKIES` | `1` (Docker: `0`) | `1` = reject cookie banners automatically |
 | `MINI_SETUP` | `1` | Auto-generate token/certificate/QR if missing |
 | `MINI_SSL` | `0` | `1` = HTTPS (self-signed certificate) |
 | `MINI_TOKEN` | *(generated)* | Auth token (also in `minifiles/token.txt`) |
